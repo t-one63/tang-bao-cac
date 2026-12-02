@@ -21,7 +21,7 @@ window.HOSTED = (() => {
     finally { clearTimeout(timer); }
     if (d.e) throw new Error(d.e.replace(/^(Exception|Error): /, ''));
     const out = JSON.parse(d.r);
-    if (a === 'saveVault') setTimeout(save);
+    if (a === 'saveVault') { setTimeout(save); dropFace(); } // đổi mật khẩu chính: phải bật lại Face ID
     return out;
   }
 
@@ -52,17 +52,97 @@ window.HOSTED = (() => {
     const x = await store('readonly', s => s.get('ban')).catch(() => null);
     if (!x) return false;
     const raw = await unwrap(x.vault, pass), dek = await importDek(raw); raw.fill(0);
+    return openLocal(x, dek);
+  }
+  async function openLocal(x, dek) {
     const d = await unseal('ban-luu-tren-may', x.box, dek);
     offline = true; savedAt = x.at;
     S.vault = x.vault; S.settings = d.settings; S.email = d.email; S.login = d.login; S.ai = null; S.dek = dek; S.authUntil = 0; lastActive = Date.now();
     $('mp').value = $('gc').value = ''; $('lock').hidden = true; $('app').hidden = false; openGate();
     absorb(d); bar(); return true;
   }
+
+  /* ---- Face ID / vân tay (passkey + PRF) ----
+     Máy sinh ra một khoá bí mật 256-bit chỉ khi nhận đúng người. Khoá đó bọc khoá kho và mã đăng nhập.
+     Không lưu mật khẩu chính. */
+  let face = null;
+  const FACE = 'khoa-face-id';
+  const can = () => !!(window.PublicKeyCredential && isSecureContext);
+  const loadFace = async () => { face = await store('readonly', s => s.get('mat')).catch(() => null) || null; };
+  const dropFace = async () => { face = null; try { await store('readwrite', s => s.delete('mat')); } catch (e) { /* không có kho */ } };
+  const cancelled = e => ['NotAllowedError', 'AbortError'].includes(e.name) ? Object.assign(new Error('Chưa nhận được Face ID / vân tay. Hãy thử lại.'), { again: true }) : e;
+  async function prf(id, salt) {
+    let c;
+    try { c = await navigator.credentials.get({ publicKey: { challenge: rnd(32), allowCredentials: [{ type: 'public-key', id, transports: ['internal'] }], userVerification: 'required', timeout: 60000, extensions: { prf: { eval: { first: salt } } } } }); }
+    catch (e) { throw cancelled(e); }
+    const r = c.getClientExtensionResults().prf, bits = r && r.results && r.results.first;
+    if (!bits) throw new Error('Máy này chưa hỗ trợ mở kho bằng Face ID / vân tay (iPhone cần iOS 18 trở lên).');
+    const k = await crypto.subtle.importKey('raw', bits, 'HKDF', false, ['deriveKey']);
+    return crypto.subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(0), info: enc.encode(FACE) }, k, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+  }
+  function setupFace() {
+    const pw = h('input', { type: 'password', autocomplete: 'off' }); let made = null;
+    const agree = check('Tôi hiểu: ai biết mật mã màn hình của máy này cũng có thể mở kho.', false);
+    const b = btn('Bật', 'check', () => busy(b, async () => {
+      if (!agree.input.checked) throw new Error('Hãy đánh dấu ô xác nhận.');
+      if (offline || !S.token) throw new Error('Cần có mạng để bật.');
+      const raw = await unwrap(S.vault, pw.value);
+      try {
+        const pass = pw.value;
+        if (!made) {
+          let c;
+          try {
+            c = await navigator.credentials.create({ publicKey: { challenge: rnd(32), rp: { name: 'Account Manager 3D' }, user: { id: rnd(16), name: S.login.user, displayName: 'Account Manager 3D' }, pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -257 }],
+              authenticatorSelection: { authenticatorAttachment: 'platform', residentKey: 'required', userVerification: 'required' }, timeout: 60000, extensions: { prf: {} } } });
+          } catch (e) { throw cancelled(e); }
+          const p = c.getClientExtensionResults().prf;
+          if (p && p.enabled === false) throw new Error('Máy này chưa hỗ trợ mở kho bằng Face ID / vân tay (iPhone cần iOS 18 trở lên).');
+          made = { id: new Uint8Array(c.rawId), salt: rnd(32) };
+        }
+        let k;
+        try { k = await prf(made.id, made.salt); } catch (e) { throw e.again ? new Error('Đã tạo chìa. Hãy bấm Bật lần nữa để hoàn tất.') : e; }
+        const box = await seal(FACE, { dek: b64(raw), user: S.login.user, authKey: await authKeyOf(pass, S.login.salt, S.login.iter) }, k);
+        const x = { id: made.id, salt: made.salt, box };
+        await store('readwrite', s => s.put(x, 'mat')); face = x;
+      } finally { raw.fill(0); }
+      d.close(); render(); form(); toast('Đã bật Face ID / vân tay');
+    }), 'main');
+    const d = modal('Bật Face ID / vân tay', [h('p.muted.small', { style: 'margin-bottom:12px' }, 'Máy có thể hỏi khuôn mặt hoặc vân tay hai lần. Mật khẩu chính vẫn dùng được như cũ.'), label('Mật khẩu chính', pw), agree], [btn('Huỷ', null, () => d.close()), b], { sticky: true, onclose: () => { pw.value = ''; } });
+  }
+  async function openFace() {
+    const x0 = face; $('lockErr').textContent = '';
+    if (!x0) return;
+    try {
+      const k = await prf(x0.id, x0.salt);
+      let o; try { o = await unseal(FACE, x0.box, k); } catch (e) { await dropFace(); form(); throw new Error('Chìa Face ID không còn dùng được. Hãy vào bằng mật khẩu chính rồi bật lại.'); }
+      const raw = unb64(o.dek), dek = await importDek(raw); raw.fill(0); o.dek = '';
+      let d;
+      try { d = await call('login', { user: o.user, authKey: o.authKey, code: $('gc').value }, ''); }
+      catch (e) {
+        if (e.net) {
+          const x = await store('readonly', s => s.get('ban')).catch(() => null);
+          if (!x) throw new Error('Không có mạng và máy chưa có bản lưu.');
+          await openLocal(x, dek); return;
+        }
+        if (/mã 2 lớp/.test(e.message)) throw new Error('Hãy nhập mã 2 lớp rồi bấm lại.');
+        if (/^Sai tên/.test(e.message)) { await dropFace(); form(); throw new Error('Mật khẩu chính đã đổi. Hãy vào bằng mật khẩu chính rồi bật lại Face ID.'); }
+        throw e;
+      }
+      S.token = d.token;
+      const data = await Q.then(() => call('load'));
+      // Chắc chắn đúng khoá kho trước khi cho sửa.
+      const one = data.recs.find(r => r.secret);
+      if (one) try { await unseal(one.id, one.secret, dek); } catch (e) { S.token = ''; await dropFace(); form(); throw new Error('Khoá kho đã đổi. Hãy vào bằng mật khẩu chính rồi bật lại Face ID.'); }
+      S.vault = d.vault; S.settings = d.settings; S.email = d.email; S.login = d.login; S.ai = d.ai; S.dek = dek; S.authUntil = 0; lastActive = Date.now();
+      $('mp').value = $('gc').value = ''; $('lock').hidden = true; $('app').hidden = false; openGate();
+      absorb(data); loadImages();
+    } catch (e) { $('lockErr').textContent = e.message; }
+  }
   async function wipe() {
     if (!confirm('Xoá bản dữ liệu và link trên máy này? Dữ liệu trong Google Sheet vẫn còn.')) return;
     gen++; clearTimeout(saveT);
     try { await store('readwrite', s => s.clear()); } catch (e) { alert('Chưa xoá được: ' + e); return; }
-    localStorage.removeItem(UK); savedAt = 0;
+    localStorage.removeItem(UK); savedAt = 0; face = null;
     if (S.dek) lockNow('Đã xoá dữ liệu trên máy này.'); else location.reload();
   }
   function close() { clearTimeout(saveT); gen++; offline = false; bar(); setTimeout(form); }
@@ -83,17 +163,23 @@ window.HOSTED = (() => {
       }, 'main');
       input.onkeydown = ev => { if (ev.key === 'Enter') { ev.preventDefault(); ok.click(); } };
       box = h('div', { id: 'linkBox' }, label('Link của app (chỉ dán một lần)', input), ok);
+      const fb = h('button.btn.wide', { id: 'faceBtn', type: 'button', hidden: true, onclick: () => busy(fb, openFace) }, svg('eye'), 'Mở bằng Face ID / vân tay');
+      $('lockFields').append(fb);
       $('lockForm').append(box, h('p', { id: 'lockMore' }, h('button', { type: 'button', onclick: () => { input.value = link(); box.hidden = !box.hidden; } }, 'Đổi link'), h('button', { type: 'button', onclick: wipe }, 'Xoá dữ liệu trên máy này')));
     }
     const have = URL_RE.test(link());
+    $('faceBtn').hidden = !face;
     box.hidden = have; $('lockFields').hidden = !have; $('lockMore').hidden = !have;
     if (!have) $('lockText').textContent = 'Dán link của app để bắt đầu.';
   }
   const card = () => h('div.card', null, h('h3', null, 'Dữ liệu trên máy này'),
     h('p.muted.small', { style: 'margin-bottom:10px' }, (savedAt ? 'Bản xem khi mất mạng lưu lúc ' + time(new Date(savedAt).toISOString()) + '. ' : 'Chưa có bản xem khi mất mạng. ') + 'Bản này đã mã hoá; mở bằng mật khẩu chính, không cần mã 2 lớp. Không dùng trên máy chung.'),
-    btn('Xoá dữ liệu trên máy này', 'trash-2', wipe, 'del'));
+    btn('Xoá dữ liệu trên máy này', 'trash-2', wipe, 'del'),
+    h('h3', { style: 'margin-top:20px' }, 'Face ID / vân tay'),
+    h('p.muted.small', { style: 'margin-bottom:10px' }, face ? 'Đang bật trên máy này.' : can() ? 'Đang tắt. Bật để mở kho không cần gõ mật khẩu chính.' : 'Trình duyệt này không hỗ trợ.'),
+    face ? btn('Tắt Face ID / vân tay', 'x', async () => { await dropFace(); render(); form(); toast('Đã tắt. Có thể xoá thêm passkey trong cài đặt của máy.'); }, 'del') : can() && btn('Bật Face ID / vân tay', 'eye', setupFace));
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
-  addEventListener('DOMContentLoaded', form);
+  addEventListener('DOMContentLoaded', () => { form(); loadFace().then(form); });
   return { send, save, open, close, card };
 })();
 
