@@ -3,13 +3,17 @@ const BOOT = null, GUEST = true;
 // Chỉ có trong trang mở app: gọi máy chủ bằng fetch và giữ một bản dữ liệu đã mã hoá để xem khi mất mạng.
 window.HOSTED = (() => {
   const URL_RE = /^https:\/\/script\.google\.com\/macros\/s\/[A-Za-z0-9_-]{20,}\/exec$/, UK = 'am3d-link';
-  let offline = false, saveT = 0, gen = 0, savedAt = 0;
+  let keepFace = false, offline = false, mode = '', saveT = 0, gen = 0, savedAt = 0, lastUser = '';
   const link = () => localStorage.getItem(UK) || '';
   const netErr = m => Object.assign(new Error(m), { net: true });
 
   /* ---- gọi máy chủ ---- */
   async function send(a, payload, t) {
+    if (mode === 'wait') throw new Error('Đang kết nối, hãy thử lại sau vài giây.');
     if (offline) throw new Error('Đang mất mạng, chỉ xem được. Hãy bấm Kết nối lại.');
+    return post(a, payload, t);
+  }
+  async function post(a, payload, t) {
     if (!URL_RE.test(link())) throw new Error('Chưa có link của app. Hãy dán link vào ô bên dưới.');
     if (!navigator.onLine) throw netErr('Không có mạng.');
     const stop = new AbortController(), timer = setTimeout(() => stop.abort(), a === 'prelogin' ? 30000 : 120000);
@@ -21,7 +25,7 @@ window.HOSTED = (() => {
     finally { clearTimeout(timer); }
     if (d.e) throw new Error(d.e.replace(/^(Exception|Error): /, ''));
     const out = JSON.parse(d.r);
-    if (a === 'saveVault') { setTimeout(save); dropFace(); } // đổi mật khẩu chính: phải bật lại Face ID
+    if (a === 'saveVault') { await write(payload.next).catch(() => {}); if (!keepFace) await dropFace(); } // bản trên máy đổi theo mật khẩu mới ngay // đổi mật khẩu chính: phải bật lại Face ID
     return out;
   }
 
@@ -39,13 +43,15 @@ window.HOSTED = (() => {
     saveT = setTimeout(async () => {
       if (!S.dek || offline || g !== gen) return;
       if (pend.size) return save(); // đợi lưu xong trên máy chủ
-      try {
-        const at = Date.now(), vault = S.vault;
-        const box = await seal('ban-luu-tren-may', { settings: S.settings, email: S.email, login: S.login, pages: S.pages, fields: S.fields, cats: S.cats, recs: S.recs, log: S.log, backups: S.backups }, S.dek);
-        if (g !== gen) return;
-        await store('readwrite', s => s.put({ vault, box, at }, 'ban')); savedAt = at;
-      } catch (e) { /* máy không cho lưu: chỉ mất tính năng xem khi mất mạng */ }
+      try { await write(S.vault, g); } catch (e) { /* máy không cho lưu: chỉ mất tính năng xem khi mất mạng */ }
     }, 800);
+  }
+  async function write(vault, g) {
+    if (!S.dek) return;
+    const at = Date.now(), L = S.login || {};
+    const box = await seal('ban-luu-tren-may', { settings: S.settings, email: S.email, login: S.login, pages: S.pages, fields: S.fields, cats: S.cats, recs: S.recs, log: S.log, backups: S.backups }, S.dek);
+    if (g !== undefined && g !== gen) return;
+    await store('readwrite', s => s.put({ vault, box, at, user: L.user || '', salt: L.salt || '', iter: L.iter || 0 }, 'ban')); savedAt = at;
   }
   // Mở bản trên máy. Trả về false nếu máy chưa có bản nào.
   async function open(pass) {
@@ -54,11 +60,42 @@ window.HOSTED = (() => {
     const raw = await unwrap(x.vault, pass), dek = await importDek(raw); raw.fill(0);
     return openLocal(x, dek);
   }
-  async function openLocal(x, dek) {
+  // Vào nhanh: mở ngay bản trên máy, rồi đăng nhập máy chủ ngầm phía sau.
+  async function fast(user, pass, code) {
+    const x = await store('readonly', s => s.get('ban')).catch(() => null);
+    if (!x || !x.salt || x.user !== user) return false;
+    const [raw, authKey] = await Promise.all([unwrap(x.vault, pass).catch(() => null), authKeyOf(pass, x.salt, x.iter)]);
+    if (!raw) return false; // có thể mật khẩu chính đã đổi ở máy khác: đi đường thường
+    const dek = await importDek(raw); raw.fill(0);
+    await openLocal(x, dek, true);
+    connect({ user, authKey, code }, dek);
+    return true;
+  }
+  async function connect(cred, dek, onBad) {
+    const g = gen;
+    let d;
+    try { d = await post('login', { ...cred, load: 1 }, ''); }
+    catch (e) {
+      if (g !== gen) return;
+      if (e.net) { mode = 'off'; bar(); return; }
+      if (onBad && /^Sai tên/.test(e.message)) await onBad();
+      lockNow(/^Sai tên/.test(e.message) ? 'Mật khẩu chính hoặc tên đăng nhập đã đổi. Hãy đăng nhập lại.' : e.message); return;
+    }
+    if (!d.data) try { d.data = await post('load', {}, d.token); } catch (e) { if (g === gen) { mode = 'off'; bar(); } return; }
+    if (g !== gen) { post('logout', {}, d.token).catch(() => {}); return; }
+    // Chắc chắn đúng khoá kho trước khi cho sửa.
+    const one = d.data.recs.find(r => r.secret);
+    if (one) try { await unseal(one.id, one.secret, dek); } catch (e) { post('logout', {}, d.token).catch(() => {}); if (onBad) await onBad(); lockNow('Khoá kho đã đổi. Hãy đăng nhập bằng mật khẩu chính.'); return; }
+    offline = false; mode = '';
+    S.token = d.token; S.vault = d.vault; S.settings = d.settings; S.email = d.email; S.login = d.login; S.ai = d.ai;
+    bar(); absorb(d.data); loadImages();
+  }
+  async function openLocal(x, dek, wait) {
     const d = await unseal('ban-luu-tren-may', x.box, dek);
-    offline = true; savedAt = x.at;
+    offline = true; mode = 'off'; savedAt = x.at;
     S.vault = x.vault; S.settings = d.settings; S.email = d.email; S.login = d.login; S.ai = null; S.dek = dek; S.authUntil = 0; lastActive = Date.now();
     $('mp').value = $('gc').value = ''; $('lock').hidden = true; $('app').hidden = false; openGate();
+    if (wait) mode = 'wait';
     absorb(d); bar(); return true;
   }
 
@@ -68,7 +105,11 @@ window.HOSTED = (() => {
   let face = null;
   const FACE = 'khoa-face-id';
   const can = () => !!(window.PublicKeyCredential && isSecureContext);
-  const loadFace = async () => { face = await store('readonly', s => s.get('mat')).catch(() => null) || null; };
+  const loadFace = async () => {
+    face = await store('readonly', s => s.get('mat')).catch(() => null) || null;
+    const x = await store('readonly', s => s.get('ban')).catch(() => null);
+    lastUser = x && x.user || '';
+  };
   const dropFace = async () => { face = null; try { await store('readwrite', s => s.delete('mat')); } catch (e) { /* không có kho */ } };
   const cancelled = e => ['NotAllowedError', 'AbortError'].includes(e.name) ? Object.assign(new Error('Chưa nhận được Face ID / vân tay. Hãy thử lại.'), { again: true }) : e;
   async function prf(id, salt) {
@@ -116,6 +157,11 @@ window.HOSTED = (() => {
       const k = await prf(x0.id, x0.salt);
       let o; try { o = await unseal(FACE, x0.box, k); } catch (e) { await dropFace(); form(); throw new Error('Chìa Face ID không còn dùng được. Hãy vào bằng mật khẩu chính rồi bật lại.'); }
       const raw = unb64(o.dek), dek = await importDek(raw); raw.fill(0); o.dek = '';
+      const x = await store('readonly', s => s.get('ban')).catch(() => null);
+      if (x) {
+        try { await openLocal(x, dek, true); } catch (e) { x.bad = 1; }
+        if (!x.bad) { connect({ user: o.user, authKey: o.authKey, code: $('gc').value }, dek, async () => { await dropFace(); form(); }); return; }
+      }
       let d;
       try { d = await call('login', { user: o.user, authKey: o.authKey, code: $('gc').value }, ''); }
       catch (e) {
@@ -138,19 +184,44 @@ window.HOSTED = (() => {
       absorb(data); loadImages();
     } catch (e) { $('lockErr').textContent = e.message; }
   }
+  // Quên mật khẩu chính: dùng Face ID lấy lại khoá kho rồi đặt mật khẩu mới. Không mất dữ liệu.
+  function resetMaster() {
+    const a = [0, 1].map(() => h('input', { type: 'password', autocomplete: 'new-password' }));
+    const b = btn('Đổi', 'check', () => busy(b, async () => {
+      if (!face) throw new Error('Máy này chưa bật Face ID.');
+      if (offline || !S.token) throw new Error('Cần có mạng. Hãy đợi kết nối xong.');
+      if (a[0].value.length < MIN_LEN) throw new Error('Mật khẩu chính cần ít nhất 12 ký tự.');
+      if (a[0].value !== a[1].value) throw new Error('Hai lần nhập không khớp.');
+      if (score(a[0].value) === 0) throw new Error('Mật khẩu quá dễ đoán. Hãy dùng dài hơn, có chữ hoa, số hoặc ký hiệu.');
+      const k = await prf(face.id, face.salt), o = await unseal(FACE, face.box, k), raw = unb64(o.dek); o.dek = '';
+      try {
+        const pass = a[0].value, next = await wrap(raw, pass), L = S.login;
+        const authKey = await authKeyOf(pass, L.salt, L.iter);
+        keepFace = true;
+        try { await api('saveVault', { expected: S.vault, next, authKey }); } finally { keepFace = false; }
+        S.vault = next; S.authUntil = 0;
+        const box = await seal(FACE, { dek: b64(raw), user: L.user, authKey }, k), x = { ...face, box };
+        await store('readwrite', s => s.put(x, 'mat')); face = x;
+      } finally { raw.fill(0); }
+      d.close(); render(); toast('Đã đặt mật khẩu chính mới. Hãy ghi ra giấy.');
+    }), 'main');
+    const d = modal('Đặt mật khẩu chính mới', [h('p.muted.small', { style: 'margin-bottom:12px' }, 'Dùng Face ID / vân tay thay cho mật khẩu cũ. Mật khẩu mới dùng cho mọi nơi: link Google, app này và các máy khác.'), label('Mật khẩu chính mới', a[0]), label('Nhập lại', a[1])],
+      [btn('Huỷ', null, () => d.close()), b], { sticky: true, onclose: () => a.forEach(i => { i.value = ''; }) });
+  }
   async function wipe() {
     if (!confirm('Xoá bản dữ liệu và link trên máy này? Dữ liệu trong Google Sheet vẫn còn.')) return;
     gen++; clearTimeout(saveT);
     try { await store('readwrite', s => s.clear()); } catch (e) { alert('Chưa xoá được: ' + e); return; }
-    localStorage.removeItem(UK); savedAt = 0; face = null;
+    localStorage.removeItem(UK); savedAt = 0; face = null; lastUser = '';
     if (S.dek) lockNow('Đã xoá dữ liệu trên máy này.'); else location.reload();
   }
-  function close() { clearTimeout(saveT); gen++; offline = false; bar(); setTimeout(form); }
+  function close() { clearTimeout(saveT); gen++; offline = false; mode = ''; bar(); setTimeout(form); }
 
   /* ---- giao diện ---- */
   function bar() {
     const old = $('offBar'); if (old) old.remove();
     if (!offline) return;
+    if (mode === 'wait') { document.body.append(h('div.wait', { id: 'offBar', role: 'status' }, h('span', null, 'Đang kết nối… bạn xem được ngay, sửa được sau vài giây'))); return; }
     document.body.append(h('div', { id: 'offBar', role: 'status' }, h('span', null, 'Mất mạng, chỉ xem. Dữ liệu lúc ' + time(new Date(savedAt).toISOString())), h('button', { type: 'button', onclick: () => lockNow('Đăng nhập để kết nối lại.') }, 'Kết nối lại')));
   }
   let box, input;
@@ -169,6 +240,7 @@ window.HOSTED = (() => {
     }
     const have = URL_RE.test(link());
     $('faceBtn').hidden = !face;
+    if (lastUser && !$('gu').value) $('gu').value = lastUser;
     box.hidden = have; $('lockFields').hidden = !have; $('lockMore').hidden = !have;
     if (!have) $('lockText').textContent = 'Dán link của app để bắt đầu.';
   }
@@ -177,10 +249,11 @@ window.HOSTED = (() => {
     btn('Xoá dữ liệu trên máy này', 'trash-2', wipe, 'del'),
     h('h3', { style: 'margin-top:20px' }, 'Face ID / vân tay'),
     h('p.muted.small', { style: 'margin-bottom:10px' }, face ? 'Đang bật trên máy này.' : can() ? 'Đang tắt. Bật để mở kho không cần gõ mật khẩu chính.' : 'Trình duyệt này không hỗ trợ.'),
+    face && btn('Quên mật khẩu chính? Đặt lại bằng Face ID', 'key-round', resetMaster, 'main'),
     face ? btn('Tắt Face ID / vân tay', 'x', async () => { await dropFace(); render(); form(); toast('Đã tắt. Có thể xoá thêm passkey trong cài đặt của máy.'); }, 'del') : can() && btn('Bật Face ID / vân tay', 'eye', setupFace));
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
   addEventListener('DOMContentLoaded', () => { form(); loadFace().then(form); });
-  return { send, save, open, close, card };
+  return { send, save, open, fast, close, card };
 })();
 
 'use strict';
@@ -189,6 +262,7 @@ const ITER = 600000, MIN_LEN = 12, IDLE_MS = () => (+S.settings.idle || 5) * 60 
 const S = { vault: '', dek: null, authUntil: 0, email: '', settings: {}, pages: [], fields: [], cats: [], recs: [], log: [], backups: [],
   view: 'dashboard', q: {}, flt: {}, sort: {}, pg: {}, open: {}, pick: new Set() };
 let lastActive = Date.now(), toastT, clipT;
+const noteCache = new Map(); // ghi chú đã giải mã, chỉ nằm trong bộ nhớ khi kho đang mở
 
 /* ---------- Gọi máy chủ ---------- */
 let calls = 0;
@@ -379,7 +453,8 @@ const norm = s => String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').repla
 const cfg = f => { try { return JSON.parse(f.config || '{}'); } catch (e) { return {}; } };
 const isSecret = f => f.type === 'password' || f.type === 'textarea';
 const pageOf = id => S.pages.find(p => p.id === id);
-const livePages = () => S.pages.filter(p => p.rs === 'ACTIVE').sort((a, b) => a.order - b.order);
+const NOTES = 'NOTES', isNote = r => r.page === NOTES;
+const livePages = () => S.pages.filter(p => p.rs === 'ACTIVE' && p.id !== NOTES).sort((a, b) => a.order - b.order);
 let fcFor = null, fc = {};
 const fieldsOf = (id, all) => {
   if (fcFor !== S.fields) { fcFor = S.fields; fc = {}; }
@@ -390,7 +465,7 @@ const recsOf = id => S.recs.filter(r => r.page === id && r.rs === 'ACTIVE');
 const values = cat => S.cats.filter(c => c.parent === cat).sort((a, b) => a.order - b.order);
 const groups = () => S.cats.filter(c => c.kind === 'group').sort((a, b) => a.order - b.order);
 const catName = id => (S.cats.find(c => c.id === id) || {}).name || '';
-const titleOf = r => r.v.name || r.v.username || r.v.email || '(không tên)';
+const titleOf = r => isNote(r) ? (noteCache.get(r.id) || {}).title || 'Ghi chú' : r.v.name || r.v.username || r.v.email || '(không tên)';
 const day = iso => { const d = new Date(iso); return isNaN(d) ? '' : d.toLocaleDateString('vi-VN'); };
 const time = iso => { const d = new Date(iso); return isNaN(d) ? '' : d.toLocaleString('vi-VN', { dateStyle: 'short', timeStyle: 'short' }); };
 function show(f, r) {
@@ -671,15 +746,16 @@ $('lockForm').onsubmit = async ev => {
   const pass = $('mp').value; $('lockErr').textContent = ''; $('unlock').disabled = true; $('unlock').textContent = 'Đang mở…';
   prefetch();
   try {
-    let raw;
+    let raw, loaded = null;
     if (GUEST) {
       const user = $('gu').value.trim().toLowerCase();
       if (!user || !pass) throw new Error('Hãy nhập tên đăng nhập và mật khẩu chính.');
+      if (window.HOSTED && await HOSTED.fast(user, pass, $('gc').value)) return;
       let s;
       try { s = await call('prelogin', { user }); } catch (e) { if (!e.net || !window.HOSTED || !await HOSTED.open(pass)) throw e; return; }
       if (!(s.iter >= 600000 && s.iter <= 5000000)) throw new Error('Dữ liệu đăng nhập không hợp lệ.');
-      const d = await call('login', { user, authKey: await authKeyOf(pass, s.salt, s.iter), code: $('gc').value });
-      $('gc').value = ''; S.token = d.token; S.vault = d.vault; S.settings = d.settings; S.email = d.email; S.login = d.login; S.ai = d.ai;
+      const d = await call('login', { user, authKey: await authKeyOf(pass, s.salt, s.iter), code: $('gc').value, load: 1 });
+      $('gc').value = ''; loaded = d.data; S.token = d.token; S.vault = d.vault; S.settings = d.settings; S.email = d.email; S.login = d.login; S.ai = d.ai;
       raw = await unwrap(S.vault, pass);
     } else if (!S.vault) {
       if (pass.length < MIN_LEN) throw new Error('Mật khẩu chính cần ít nhất 12 ký tự.');
@@ -689,7 +765,7 @@ $('lockForm').onsubmit = async ev => {
       const v = await wrap(raw, pass); await api('saveVault', { expected: '', next: v }); S.vault = v;
     } else raw = await unwrap(S.vault, pass);
     const dek = await importDek(raw); raw.fill(0);
-    const d = await (pre || Q.then(() => api('load'))); pre = null; clearTimeout(preT);
+    const d = loaded || await (pre || Q.then(() => api('load'))); pre = null; clearTimeout(preT);
     S.dek = dek; S.authUntil = 0; lastActive = Date.now();
     $('mp').value = $('mp2').value = ''; $('lock').hidden = true; $('app').hidden = false; openGate();
     absorb(d); loadImages();
@@ -699,7 +775,7 @@ $('lockForm').onsubmit = async ev => {
 function lockNow(msg) {
   if (window.HOSTED) HOSTED.close();
   if (GUEST && S.token) { const t = S.token; S.token = ''; Q.then(() => call('logout', {}, t)).catch(() => {}); } // chờ lưu xong rồi mới đăng xuất
-  healthCache = null; A.msgs = []; A.map = []; pre = null;
+  noteCache.clear(); healthCache = null; A.msgs = []; A.map = []; pre = null;
   S.dek = null; S.authUntil = 0; S.recs = []; S.log = []; S.q = {}; S.flt = {}; S.pick = new Set(); $('toast').hidden = true; $('toast').replaceChildren();
   document.querySelectorAll('dialog').forEach(d => { d.querySelectorAll('input,textarea').forEach(i => { i.value = ''; }); if (d.open) d.close(); });
   $('view').replaceChildren(); $('gq').value = '';
@@ -752,7 +828,7 @@ const csvRaw = s => /^'['=+\-@\t\r]/.test(s) ? s.slice(1) : s;
 function navItems() {
   const all = [{ id: 'dashboard', name: 'Động phủ', icon: 'layout-dashboard' },
     ...livePages().map(p => ({ id: p.id, name: p.name, icon: p.icon, color: p.color })),
-    { id: 'all', name: 'Tất cả', icon: 'scroll' }, { id: 'cats', name: 'Danh mục', icon: 'tags' },
+    { id: 'notes', name: 'Ghi chú', icon: 'note' }, { id: 'all', name: 'Tất cả', icon: 'scroll' }, { id: 'cats', name: 'Danh mục', icon: 'tags' },
     { id: 'settings', name: 'Cài đặt', icon: 'settings' }];
   let order = []; try { order = JSON.parse(S.settings.menu || '[]'); } catch (e) { /* dùng thứ tự mặc định */ }
   // Trang mới chưa có trong thứ tự đã lưu thì nằm ngay trước "Tài khoản".
@@ -767,14 +843,14 @@ function go(id) {
 function renderNav() {
   const items = navItems(), types = items.filter(x => x.color), rest = items.filter(x => !x.color), one = x => h('button.nav-i' + (S.view === x.id ? '.on' : ''), { type: 'button', title: x.name, onclick: () => go(x.id), 'aria-current': S.view === x.id ? 'page' : null },
     x.color ? h('span.tint', { style: '--c:' + x.color }, svg(x.icon)) : svg(x.icon), h('span', null, x.name), x.color ? h('em', null, String(recsOf(x.id).length)) : null);
-  const head = rest.filter(x => x.id === 'dashboard' || x.id === 'all'), tail = rest.filter(x => !head.includes(x));
+  const head = rest.filter(x => ['dashboard', 'notes', 'all'].includes(x.id)), tail = rest.filter(x => !head.includes(x));
   const top = $('nav').scrollTop;
   $('nav').replaceChildren(...head.map(one), h('div.nav-g', null, 'Loại tài khoản'), ...types.map(one), h('button.nav-i.addp', { type: 'button', title: 'Thêm loại tài khoản', onclick: () => { $('app').classList.remove('open'); pickTemplate(); } }, svg('plus'), h('span', null, 'Thêm loại')), h('div.nav-g', null, 'Quản lý'), ...tail.map(one));
   $('nav').scrollTop = top;
   const tab = (name, icon, on, fn) => h('button' + (on ? '.on' : ''), { type: 'button', onclick: fn, 'aria-current': on ? 'page' : null }, svg(icon), h('span', null, name));
-  const fab = tab('Thêm tài khoản', 'plus', false, () => { const p = pageOf(S.view); if (p) editRec(p); else pasteBox(); }); fab.className = 'fab'; fab.setAttribute('aria-label', 'Thêm tài khoản');
-  $('bottom').replaceChildren(tab('Động phủ', 'layout-dashboard', S.view === 'dashboard', () => go('dashboard')), tab('Tất cả', 'scroll', S.view === 'all', () => go('all')), fab,
-    tab('Loại', 'layers', !['dashboard', 'all'].includes(S.view), () => $('app').classList.add('open')), tab('Khí linh', 'sparkles', false, () => assistant()));
+  const fab = tab('Thêm tài khoản', 'plus', false, () => { const p = pageOf(S.view); if (S.view === 'notes') editNote(); else if (p) editRec(p); else pasteBox(); }); fab.className = 'fab'; fab.setAttribute('aria-label', 'Thêm tài khoản');
+  $('bottom').replaceChildren(tab('Động phủ', 'layout-dashboard', S.view === 'dashboard', () => go('dashboard')), tab('Ghi chú', 'note', S.view === 'notes', () => go('notes')), fab,
+    tab('Loại', 'layers', !['dashboard', 'notes'].includes(S.view), () => $('app').classList.add('open')), tab('Khí linh', 'sparkles', false, () => assistant()));
 }
 // Gõ tìm kiếm: gộp các lần vẽ lại để không giật.
 let drawT; const drawSoon = id => { clearTimeout(drawT); drawT = setTimeout(() => { if (S.dek && S.view === id) drawList(id); }, 60); };
@@ -796,9 +872,10 @@ function render() {
   if (!navItems().some(x => x.id === S.view)) S.view = 'dashboard';
   renderNav();
   const f = document.activeElement && document.activeElement.id === 'lq' ? document.activeElement.selectionStart : -1;
-  const v = { dashboard: viewDash, all: () => viewList('all'), cats: viewCats, settings: viewSettings }[S.view] || (() => viewList(S.view));
+  const v = { dashboard: viewDash, notes: viewNotes, all: () => viewList('all'), cats: viewCats, settings: viewSettings }[S.view] || (() => viewList(S.view));
   $('view').replaceChildren(...[v()].flat(Infinity));
-  if (['dashboard', 'cats', 'settings'].indexOf(S.view) < 0) drawList(S.view);
+  if (['dashboard', 'cats', 'settings', 'notes'].indexOf(S.view) < 0) drawList(S.view);
+  if (S.view === 'notes') drawNotes();
   if (f >= 0 && $('lq')) { $('lq').focus(); $('lq').setSelectionRange(f, f); }
 }
 // Linh châu: điểm an toàn hiện thành cảnh giới tu luyện.
@@ -1077,6 +1154,64 @@ function drawList(id) {
   const turn = d => { S.pg[id] = n + d; drawList(id); scrollTo(0, 0); };
   const prev = ico('Trang trước', 'chevron-left', () => turn(-1)), next = ico('Trang sau', 'chevron-right', () => turn(1)); prev.disabled = !n; next.disabled = n >= pages - 1;
   box.replaceChildren(body, h('div.pager', null, pages > 1 && prev, h('span.muted.small', null, list.length + ' tài khoản' + (pages > 1 ? ' · trang ' + (n + 1) + '/' + pages : '')), pages > 1 && next)); syncPick();
+}
+
+/* ---------- Ghi chú bí mật ----------
+   Tiêu đề và nội dung đều mã hoá. Bản giải mã chỉ nằm trong bộ nhớ, xoá khi khoá kho. */
+const NOTE_MAX = 10000;
+async function noteOf(r) {
+  const c = noteCache.get(r.id);
+  if (c && c.secret === r.secret) return c;
+  let o = {}; try { o = await unseal(r.id, r.secret, key()); } catch (e) { o = { title: '(không giải mã được)', body: '' }; }
+  const x = { secret: r.secret, title: o.title || '', body: o.body || '', pin: !!o.pin };
+  noteCache.set(r.id, x); return x;
+}
+// Giải mã những ghi chú chưa có trong bộ nhớ. Trả về true nếu vừa giải mã thêm.
+async function notesReady(list) { let n = false; for (const r of list) if ((noteCache.get(r.id) || {}).secret !== r.secret) { await noteOf(r); n = true; } return n; }
+function viewNotes() {
+  const q = h('input', { id: 'nq', type: 'search', value: S.q.notes || '', placeholder: 'Tìm trong ghi chú…', 'aria-label': 'Tìm trong ghi chú', autocomplete: 'off', oninput: () => { S.q.notes = q.value; drawNotes(); } });
+  const peek = check('Hiện xem trước', S.settings.notePeek === '1', ev => setSettings({ notePeek: ev.target.checked ? '1' : '' }));
+  return [h('div.banner', cover(), h('span.logo', { style: '--c:#c9973b' }, svg('note')), h('div', null, h('b', null, 'Ghi chú'), h('div.small', { id: 'nCount' }, recsOf(NOTES).length + ' ghi chú')), h('div.head', null, btn('Thêm', 'plus', () => editNote(), 'main'))),
+    h('div.tools', null, h('label.search', null, svg('search'), q), peek), h('div', { id: 'noteBox' }, h('p.muted', null, 'Đang mở…'))];
+}
+async function drawNotes() {
+  const list = recsOf(NOTES); await notesReady(list);
+  const box = $('noteBox'); if (!box || S.view !== 'notes') return;
+  const qq = norm((S.q.notes || '').trim()), peek = S.settings.notePeek === '1';
+  const rows = list.map(r => [r, noteCache.get(r.id)]).filter(([, n]) => n && (!qq || norm(n.title + ' ' + n.body).includes(qq)))
+    .sort((a, b) => b[1].pin - a[1].pin || String(b[0].updated).localeCompare(String(a[0].updated)));
+  if (!rows.length) { box.replaceChildren(empty('note', list.length ? 'Không có ghi chú phù hợp.' : 'Chưa có ghi chú nào. Bấm “Thêm” để ghi điều quan trọng: mã dự phòng, câu hỏi bảo mật, số tài khoản…')); return; }
+  box.replaceChildren(h('div.notes', null, rows.map(([r, n]) => h('button.note' + (n.pin ? '.pin' : ''), { type: 'button', onclick: () => openNote(r.id) },
+    h('b', null, n.pin ? '📌 ' : '', n.title || '(không tiêu đề)'), peek && n.body ? h('span.pv', null, n.body.slice(0, 220)) : null, h('small', null, 'Sửa ' + time(r.updated || r.created))))));
+}
+async function openNote(id) {
+  const r = S.recs.find(x => x.id === id); if (!r) return;
+  const n = await noteOf(r);
+  const body = h('div.notebody', null, n.body || '(trống)');
+  const del = btn('Xoá', 'trash-2', () => busy(del, async () => { if (await trash([r])) d.close(); }), 'del');
+  const d = modal(n.title || 'Ghi chú', [h('p.muted.small', { style: 'margin-bottom:10px' }, 'Tạo ' + time(r.created) + ' · sửa ' + time(r.updated)), body],
+    [del, btn('Chép', 'copy', () => copy(n.body, 'nội dung', true)), btn('Sửa', 'pencil', () => { d.close(); editNote(r); }, 'main')], { panel: true });
+}
+async function editNote(r, draft) {
+  const n = draft || (r ? await noteOf(r) : { title: '', body: '', pin: false });
+  const title = h('input', { value: n.title, maxLength: 120, autocomplete: 'off' }), body = h('textarea.notearea', { value: n.body, maxLength: NOTE_MAX, rows: 12 });
+  const pin = check('Ghim lên đầu', n.pin), count = h('span.small.muted'), err = h('p.err', { role: 'alert' });
+  const upd = () => { count.textContent = body.value.length + '/' + NOTE_MAX; }; body.oninput = upd; upd();
+  const save = btn('Lưu', 'check', () => busy(save, async () => {
+    err.textContent = '';
+    if (!title.value.trim() && !body.value.trim()) throw new Error('Ghi chú đang trống.');
+    if (!pageOf(NOTES)) await act('ensureNotes', {});
+    const rid = r ? r.id : newId(), cur = S.recs.find(x => x.id === rid) || r;
+    const sec = { title: title.value.trim(), body: body.value, pin: pin.input.checked ? 1 : 0 };
+    const it = await sealItem({ id: rid, expected: r && r.updated, v: {}, sec });
+    noteCache.set(rid, { secret: it.secret, title: sec.title, body: sec.body, pin: !!sec.pin });
+    d.close(); toast('Đã lưu ghi chú');
+    optimistic([[rid, { id: rid, page: NOTES, rs: 'ACTIVE', created: cur ? cur.created : new Date().toISOString(), updated: cur ? cur.updated : '', secret: it.secret, v: {} }]],
+      'saveRecords', () => ({ page: NOTES, items: [{ ...it, expected: expectOf(rid, it.expected) }] }), () => editNote(r, { ...sec, pin: !!sec.pin }));
+  }), 'main');
+  const d = modal(r ? 'Sửa ghi chú' : 'Ghi chú mới', [label('Tiêu đề', title), label('Nội dung', body), h('div.row.no', null, h('div.grow', null, pin), count), err,
+    h('p.muted.small', null, 'Được mã hoá như mật khẩu. Không ghi mã PIN hay OTP ngân hàng.')], [btn('Huỷ', null, () => d.close()), save], { sticky: true, onclose: () => { title.value = body.value = ''; } });
+  (r ? body : title).focus();
 }
 
 /* ---------- Đăng nhập bằng link ---------- */
@@ -1373,7 +1508,7 @@ function viewSettings() {
   const s = S.settings, name = h('input', { value: s.appName, maxLength: 40 }), accent = h('input', { type: 'color', value: s.accent }), theme = select([['dark', 'Tối'], ['light', 'Sáng']], s.theme), size = select(['10', '20', '50', '100'].map(x => [x, x + ' dòng']), s.pageSize);
   const save = btn('Lưu giao diện', 'check', () => busy(save, async () => setSettings({ appName: name.value.trim() || S.settings.appName, accent: accent.value, theme: theme.value, pageSize: size.value }, 'Đã lưu')), 'main');
   const nav = navItems(), move = (i, k) => () => { const ids = nav.map(x => x.id); [ids[i], ids[i + k]] = [ids[i + k], ids[i]]; setSettings({ menu: JSON.stringify(ids) }); };
-  const trash = S.recs.filter(r => r.rs === 'DELETED');
+  const trash = S.recs.filter(r => r.rs === 'DELETED'); notesReady(trash.filter(isNote)).then(n => { if (n && S.view === 'settings') render(); });
   const swatch = h('div.sw', { role: 'group', 'aria-label': 'Màu có sẵn' }, ['#e8c26a', '#63d8b4', '#ff8a6b', '#ff9fb2', '#7cc8ff', '#c9b6ff', '#f2efe4'].map(c => h('button' + (c === s.accent ? '.on' : ''), { type: 'button', style: 'background:' + c, 'aria-label': 'Màu ' + c, onclick: () => setSettings({ accent: c }, 'Đã đổi màu') })));
   const jump = ['Giao diện', 'Ảnh nền', 'Đăng nhập không cần Gmail', 'Bảo mật', 'Trang quản lý', 'Sao lưu', 'Thùng rác'].map(t => h('button.qc', { type: 'button', onclick: () => { const c = [...document.querySelectorAll('.setg h3')].find(x => x.textContent.startsWith(t)); if (c) c.closest('.card').scrollIntoView({ behavior: 'smooth', block: 'start' }); } }, t));
   return [h('div.head', null, h('h2', null, 'Cài đặt')), h('div.qcs', null, jump), h('div.setg', null,
@@ -1381,10 +1516,10 @@ function viewSettings() {
     window.HOSTED && HOSTED.card(), loginCard(), aiCard(),
     pictureCard('bg', 'Ảnh nền'), pictureCard('cover', 'Ảnh bìa'),
     h('div.card', null, h('h3', null, 'Thứ tự menu'), nav.map((x, i) => h('div.line', null, h('div.grow', null, x.name), i > 0 && ico('Lên', 'arrow-up', move(i, -1)), i < nav.length - 1 && ico('Xuống', 'arrow-down', move(i, 1))))),
-    h('div.card', null, h('div.row.no', null, h('h3.grow', { style: 'margin:0' }, 'Trang quản lý'), btn('Thêm loại', 'plus', () => pickTemplate())), [...S.pages].sort((a, b) => a.order - b.order).map(p => h('div.line', null, h('i.dot', { style: 'background:' + p.color }), h('div.grow', null, p.name + (p.rs === 'ACTIVE' ? '' : ' (đang ẩn)'), h('div.muted.small', null, recsOf(p.id).length + ' tài khoản · trang tính “' + p.sheet + '”')), ico('Tùy chỉnh', 'settings', () => editPage(p))))),
+    h('div.card', null, h('div.row.no', null, h('h3.grow', { style: 'margin:0' }, 'Trang quản lý'), btn('Thêm loại', 'plus', () => pickTemplate())), [...S.pages].filter(p => p.id !== NOTES).sort((a, b) => a.order - b.order).map(p => h('div.line', null, h('i.dot', { style: 'background:' + p.color }), h('div.grow', null, p.name + (p.rs === 'ACTIVE' ? '' : ' (đang ẩn)'), h('div.muted.small', null, recsOf(p.id).length + ' tài khoản · trang tính “' + p.sheet + '”')), ico('Tùy chỉnh', 'settings', () => editPage(p))))),
     h('div.card', null, h('h3', null, 'Bảo mật'), h('p.muted.small', { style: 'margin-bottom:10px' }, 'Đăng nhập: ' + S.email), label('Tự khoá khi không dùng', select([['1', '1 phút'], ['3', '3 phút'], ['5', '5 phút'], ['15', '15 phút']], s.idle, ev => setSettings({ idle: ev.target.value }, 'Đã lưu'))), h('div.row', null, btn('Đổi mật khẩu chính', 'key-round', changeMaster), btn('Kiểm tra mật khẩu yếu', 'shield-check', audit))),
     h('div.card', null, h('h3', null, 'Sao lưu'), h('p.muted.small', { style: 'margin-bottom:10px' }, 'File sao lưu được mã hoá toàn bộ. Muốn mở cần mật khẩu chính tại lúc sao lưu.'), h('div.row', null, btn('Sao lưu', 'download', ev => busy(ev.currentTarget, backup)), btn('Khôi phục', 'upload', restore), btn('Xuất CSV / ghi chú', 'download', () => exportCsv('all'))), S.backups.slice(0, 4).map(b => h('div.line', null, h('div.grow.small', null, b.action + ': ' + b.count + ' bản ghi'), h('span.muted.small', null, time(b.created))))),
-    h('div.card', null, h('h3', null, 'Thùng rác (' + trash.length + ')'), trash.length ? trash.map(r => h('div.line', null, h('div.grow', null, titleOf(r), h('div.muted.small', null, pageOf(r.page).name)),
+    h('div.card', null, h('h3', null, 'Thùng rác (' + trash.length + ')'), trash.length ? trash.map(r => h('div.line', null, h('div.grow', null, titleOf(r), h('div.muted.small', null, isNote(r) ? 'Ghi chú' : pageOf(r.page).name)),
       ico('Lấy lại', 'rotate-ccw', () => untrash([r])),
       ico('Xoá hẳn', 'trash-2', async () => { if (await confirmBox('Xoá hẳn?', '“' + titleOf(r) + '” sẽ bị xoá vĩnh viễn khỏi danh sách.', 'Xoá hẳn')) { optimistic([[r.id, null]], 'purgeRecord', () => ({ page: r.page, id: r.id })); toast('Đã xoá hẳn'); } }))) : h('p.muted.small', null, 'Trống.')))];
 }
